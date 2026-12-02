@@ -12,6 +12,20 @@ The Real Estate Valuation System is built using Python, Machine Learning, and St
 
 The application also integrates SHAP (SHapley Additive exPlanations) to make model predictions more interpretable.
 
+## 🖥️ Application Screenshots
+
+### 1. Dashboard Overview
+![Dashboard Overview](screenshots/01_overview.png)
+
+### 2. Property Input Form
+![Property Input Form](screenshots/02_property_input.png)
+
+### 3. Property Price Prediction
+![Property Price Prediction](screenshots/03_prediction.png)
+
+### 4. SHAP Explainability Analysis
+![SHAP Analysis](screenshots/04_shap_analysis.jpeg)
+
 ## ✨ Key Features
 
 - 🏡 **Property Price Prediction:** Estimates property prices based on selected property characteristics.
