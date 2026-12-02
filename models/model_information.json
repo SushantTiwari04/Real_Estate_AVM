@@ -1,0 +1,8 @@
+{
+    "project_name": "Real Estate Automated Valuation Model",
+    "selected_model": "Gradient Boosting",
+    "cross_validation_rmse": 26452.691729848488,
+    "test_mae": 16205.730224228833,
+    "test_rmse": 26492.19215250873,
+    "test_r2_score": 0.9084998178580955
+}
