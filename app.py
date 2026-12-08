@@ -1,14 +1,16 @@
 
+import json
+from pathlib import Path
+from io import BytesIO
+from datetime import datetime
+from xml.sax.saxutils import escape
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 import joblib
 import shap
-import matplotlib.pyplot as plt
-
-from pathlib import Path
-from io import BytesIO
-from datetime import datetime
+import plotly.express as px
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -23,9 +25,9 @@ from reportlab.platypus import (
 )
 
 
-# --------------------------------------------------
-# PAGE CONFIGURATION
-# --------------------------------------------------
+# ============================================================
+# 1. PAGE CONFIGURATION
+# ============================================================
 
 st.set_page_config(
     page_title="Real Estate Valuation System",
@@ -35,234 +37,491 @@ st.set_page_config(
 )
 
 
-# --------------------------------------------------
-# PATHS AND MODEL LOADING
-# --------------------------------------------------
+# ============================================================
+# 2. PROJECT PATHS
+# ============================================================
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).parent
 
 MODEL_PATH = BASE_DIR / "models" / "best_model.joblib"
 DEFAULT_INPUT_PATH = BASE_DIR / "models" / "default_input.joblib"
-DATA_PATH = BASE_DIR / "ames_housing.csv"
+FEATURE_NAMES_PATH = BASE_DIR / "models" / "feature_names.json"
+MODEL_INFO_PATH = BASE_DIR / "models" / "model_information.json"
+DATASET_PATH = BASE_DIR / "ames_housing.csv"
+CSS_PATH = BASE_DIR / "assets" / "style.css"
 
+
+# ============================================================
+# 3. LOAD CSS
+# ============================================================
+
+def load_css():
+
+    if CSS_PATH.exists():
+
+        with open(CSS_PATH, encoding="utf-8") as file:
+
+            st.markdown(
+                f"<style>{file.read()}</style>",
+                unsafe_allow_html=True
+            )
+
+
+load_css()
+
+
+# ============================================================
+# 4. LOAD PROJECT FILES
+# ============================================================
 
 @st.cache_resource
 def load_model():
-    model = joblib.load(MODEL_PATH)
-    default_input = joblib.load(DEFAULT_INPUT_PATH)
-    return model, default_input
+
+    return joblib.load(MODEL_PATH)
+
+
+@st.cache_data
+def load_default_input():
+
+    data = joblib.load(DEFAULT_INPUT_PATH)
+
+    if isinstance(data, pd.Series):
+        data = data.to_frame().T
+
+    return data
+
+
+@st.cache_data
+def load_feature_names():
+
+    if FEATURE_NAMES_PATH.exists():
+
+        with open(FEATURE_NAMES_PATH, encoding="utf-8") as file:
+            return json.load(file)
+
+    return []
+
+
+@st.cache_data
+def load_model_info():
+
+    if MODEL_INFO_PATH.exists():
+
+        with open(MODEL_INFO_PATH, encoding="utf-8") as file:
+            return json.load(file)
+
+    return {}
 
 
 @st.cache_data
 def load_dataset():
-    if not DATA_PATH.exists():
-        return None
 
-    return pd.read_csv(DATA_PATH)
+    if DATASET_PATH.exists():
+        return pd.read_csv(DATASET_PATH)
+
+    return pd.DataFrame()
 
 
 try:
-    model, default_input = load_model()
-except Exception as e:
-    st.error(f"Could not load model files: {e}")
+
+    pipeline = load_model()
+    default_input = load_default_input()
+    feature_names = load_feature_names()
+    model_info = load_model_info()
+    df = load_dataset()
+
+except Exception as error:
+
+    st.error(f"Unable to load project files: {error}")
+
+    st.info(
+        "Check that the models folder contains best_model.joblib "
+        "and default_input.joblib."
+    )
+
     st.stop()
 
 
-df = load_dataset()
+# ============================================================
+# 5. MODEL AND DATA HELPERS
+# ============================================================
+
+def get_pipeline_steps():
+
+    if hasattr(pipeline, "named_steps"):
+        return pipeline.named_steps
+
+    return {}
 
 
-# --------------------------------------------------
-# CUSTOM CSS
-# --------------------------------------------------
+def predict_property(property_data):
 
-st.markdown("""
-<style>
+    prediction = pipeline.predict(property_data)
 
-.stApp {
-    background-color: #F5F7FB;
-}
+    price = float(prediction[0])
 
-section[data-testid="stSidebar"] {
-    background-color: #FFFFFF;
-    border-right: 1px solid #E5E7EB;
-}
+    if not np.isfinite(price):
+        raise ValueError("The model returned an invalid prediction.")
 
-.main-title {
-    font-size: 34px;
-    font-weight: 800;
-    color: #17365D;
-}
-
-.subtitle {
-    color: #64748B;
-    font-size: 15px;
-}
-
-.metric-card {
-    background: white;
-    padding: 22px;
-    border-radius: 14px;
-    border: 1px solid #E5E7EB;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.03);
-}
-
-.metric-label {
-    color: #64748B;
-    font-size: 14px;
-}
-
-.metric-value {
-    color: #17365D;
-    font-size: 27px;
-    font-weight: 750;
-}
-
-.section-title {
-    color: #17365D;
-    font-weight: 700;
-    font-size: 23px;
-    margin-top: 15px;
-}
-
-div.stButton > button {
-    border-radius: 8px;
-    font-weight: 600;
-}
-
-</style>
-""", unsafe_allow_html=True)
+    return price
 
 
-# --------------------------------------------------
-# HELPER FUNCTIONS
-# --------------------------------------------------
+def format_price(value):
 
-def money(value):
     return f"${value:,.2f}"
 
 
-def get_neighborhoods():
-    if df is None or "Neighborhood" not in df.columns:
-        return []
-
-    return sorted(df["Neighborhood"].dropna().unique().tolist())
-
-
 def build_property_data(values):
+
+    """
+    Start with the saved default model row.
+    Replace the features entered by the user.
+    Other model features retain their saved default values.
+    """
+
     property_data = default_input.copy()
 
     if isinstance(property_data, pd.Series):
         property_data = property_data.to_frame().T
 
-    property_data = property_data.reset_index(drop=True)
+    property_data = property_data.copy()
 
-    for key, value in values.items():
-        if key in property_data.columns:
-            property_data.loc[0, key] = value
+    for column, value in values.items():
+
+        if column in property_data.columns:
+            property_data.loc[:, column] = value
+
+    # Update engineered features if they exist.
+
+    if "TotalArea" in property_data.columns:
+
+        property_data.loc[:, "TotalArea"] = (
+            values.get("GrLivArea", property_data["GrLivArea"].iloc[0])
+            + values.get("TotalBsmtSF", 0)
+        )
+
+    if (
+        "HouseAge" in property_data.columns
+        and "YrSold" in property_data.columns
+    ):
+
+        sale_year = int(property_data["YrSold"].iloc[0])
+        year_built = int(values.get("YearBuilt", 2000))
+
+        property_data.loc[:, "HouseAge"] = max(
+            0, sale_year - year_built
+        )
 
     return property_data
 
 
-def render_property_inputs(key_prefix):
-    st.subheader("Property Details")
+def validate_property_data(property_data):
 
-    values = {}
+    required_fields = [
+        "OverallQual",
+        "GrLivArea",
+        "GarageCars",
+        "TotalBsmtSF",
+        "YearBuilt",
+        "FullBath",
+        "BedroomAbvGr",
+        "LotArea"
+    ]
 
-    col1, col2 = st.columns(2)
+    for field in required_fields:
 
-    with col1:
-        values["OverallQual"] = st.slider(
-            "Overall Quality",
-            1, 10, 5,
-            key=f"{key_prefix}_quality"
+        if field not in property_data.columns:
+            return False, f"Missing required feature: {field}"
+
+        value = pd.to_numeric(
+            property_data[field].iloc[0],
+            errors="coerce"
         )
 
-        values["GrLivArea"] = st.number_input(
-            "Living Area (sq ft)",
-            min_value=300,
-            max_value=6000,
-            value=1500,
-            step=50,
-            key=f"{key_prefix}_area"
-        )
+        if pd.isna(value) or not np.isfinite(value):
+            return False, f"{field} must contain a valid number."
 
-        values["GarageCars"] = st.selectbox(
-            "Garage Capacity",
-            [0, 1, 2, 3, 4],
-            index=2,
-            key=f"{key_prefix}_garage"
-        )
+    row = property_data.iloc[0]
 
-        values["TotalBsmtSF"] = st.number_input(
-            "Basement Area (sq ft)",
-            min_value=0,
-            max_value=3000,
-            value=800,
-            step=50,
-            key=f"{key_prefix}_basement"
-        )
+    limits = {
+        "OverallQual": (1, 10),
+        "GrLivArea": (300, 10000),
+        "GarageCars": (0, 5),
+        "TotalBsmtSF": (0, 5000),
+        "YearBuilt": (1800, datetime.now().year),
+        "FullBath": (0, 5),
+        "BedroomAbvGr": (0, 10),
+        "LotArea": (500, 100000)
+    }
 
-    with col2:
-        values["YearBuilt"] = st.number_input(
-            "Year Built",
-            min_value=1870,
-            max_value=2026,
-            value=2000,
-            key=f"{key_prefix}_year"
-        )
+    for field, (minimum, maximum) in limits.items():
 
-        values["FullBath"] = st.selectbox(
-            "Full Bathrooms",
-            [0, 1, 2, 3, 4],
-            index=2,
-            key=f"{key_prefix}_bath"
-        )
+        value = float(row[field])
 
-        values["BedroomAbvGr"] = st.selectbox(
-            "Bedrooms",
-            [1, 2, 3, 4, 5, 6],
-            index=2,
-            key=f"{key_prefix}_bedrooms"
-        )
+        if not minimum <= value <= maximum:
 
-        values["LotArea"] = st.number_input(
-            "Lot Area (sq ft)",
-            min_value=1000,
-            max_value=50000,
-            value=8000,
-            step=500,
-            key=f"{key_prefix}_lot"
-        )
-
-    if "Neighborhood" in default_input.columns:
-        neighborhoods = get_neighborhoods()
-
-        if neighborhoods:
-            values["Neighborhood"] = st.selectbox(
-                "Neighborhood",
-                neighborhoods,
-                key=f"{key_prefix}_neighborhood"
+            return (
+                False,
+                f"{field} must be between {minimum} and {maximum}."
             )
 
-    return values
+    return True, "Property details validated successfully."
 
 
-def predict_property(values):
+def get_neighborhoods():
+
+    if (
+        not df.empty
+        and "Neighborhood" in df.columns
+    ):
+
+        values = (
+            df["Neighborhood"]
+            .dropna()
+            .astype(str)
+            .unique()
+            .tolist()
+        )
+
+        return sorted(values)
+
+    if "Neighborhood" in default_input.columns:
+
+        return sorted(
+            default_input["Neighborhood"]
+            .dropna()
+            .astype(str)
+            .unique()
+            .tolist()
+        )
+
+    return []
+
+
+# ============================================================
+# 6. PROPERTY INPUT FORM
+# ============================================================
+
+def render_property_inputs(
+    prefix,
+    title="Property Details"
+):
+
+    st.subheader(title)
+
+    with st.form(key=f"{prefix}_form"):
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            overall_qual = st.slider(
+                "Overall Quality",
+                min_value=1,
+                max_value=10,
+                value=7,
+                key=f"{prefix}_quality"
+            )
+
+            living_area = st.number_input(
+                "Living Area (sq ft)",
+                min_value=300,
+                max_value=10000,
+                value=1500,
+                step=50,
+                key=f"{prefix}_living"
+            )
+
+            garage_cars = st.number_input(
+                "Garage Capacity",
+                min_value=0,
+                max_value=5,
+                value=2,
+                key=f"{prefix}_garage"
+            )
+
+        with col2:
+
+            basement_area = st.number_input(
+                "Basement Area (sq ft)",
+                min_value=0,
+                max_value=5000,
+                value=800,
+                step=50,
+                key=f"{prefix}_basement"
+            )
+
+            year_built = st.number_input(
+                "Year Built",
+                min_value=1800,
+                max_value=datetime.now().year,
+                value=2000,
+                key=f"{prefix}_year"
+            )
+
+            full_bath = st.number_input(
+                "Full Bathrooms",
+                min_value=0,
+                max_value=5,
+                value=2,
+                key=f"{prefix}_bath"
+            )
+
+        with col3:
+
+            bedrooms = st.number_input(
+                "Bedrooms",
+                min_value=0,
+                max_value=10,
+                value=3,
+                key=f"{prefix}_bedrooms"
+            )
+
+            lot_area = st.number_input(
+                "Lot Area (sq ft)",
+                min_value=500,
+                max_value=100000,
+                value=8000,
+                step=100,
+                key=f"{prefix}_lot"
+            )
+
+            neighborhoods = get_neighborhoods()
+
+            if neighborhoods:
+
+                default_neighborhood = (
+                    "NAmes"
+                    if "NAmes" in neighborhoods
+                    else neighborhoods[0]
+                )
+
+                neighborhood = st.selectbox(
+                    "Neighborhood",
+                    neighborhoods,
+                    index=neighborhoods.index(default_neighborhood),
+                    key=f"{prefix}_neighborhood"
+                )
+
+            else:
+
+                neighborhood = None
+
+                st.caption(
+                    "Neighborhood data is unavailable."
+                )
+
+        submitted = st.form_submit_button(
+            "Generate Valuation",
+            use_container_width=True
+        )
+
+    values = {
+        "OverallQual": overall_qual,
+        "GrLivArea": living_area,
+        "GarageCars": garage_cars,
+        "TotalBsmtSF": basement_area,
+        "YearBuilt": year_built,
+        "FullBath": full_bath,
+        "BedroomAbvGr": bedrooms,
+        "LotArea": lot_area
+    }
+
+    if neighborhood is not None:
+        values["Neighborhood"] = neighborhood
+
     property_data = build_property_data(values)
-    prediction = float(model.predict(property_data)[0])
 
-    return property_data, prediction
+    return submitted, property_data
 
+
+# ============================================================
+# 7. SHAP EXPLANATION
+# ============================================================
+
+def get_shap_explanation(property_data):
+
+    try:
+
+        steps = get_pipeline_steps()
+
+        preprocessor = steps.get("preprocessor")
+        estimator = steps.get("model")
+
+        if preprocessor is None or estimator is None:
+            return None
+
+        transformed_data = preprocessor.transform(property_data)
+
+        if hasattr(transformed_data, "toarray"):
+            transformed_data = transformed_data.toarray()
+
+        transformed_data = np.asarray(
+            transformed_data,
+            dtype=np.float64
+        )
+
+        names = list(
+            preprocessor.get_feature_names_out()
+        )
+
+        explainer = shap.TreeExplainer(estimator)
+
+        shap_values = explainer.shap_values(
+            transformed_data
+        )
+
+        if isinstance(shap_values, list):
+            shap_values = shap_values[0]
+
+        contributions = np.asarray(shap_values)
+
+        if contributions.ndim > 1:
+            contributions = contributions[0]
+
+        contributions = contributions.reshape(-1)
+
+        if len(names) != len(contributions):
+            return None
+
+        explanation = pd.DataFrame({
+            "Feature": names,
+            "Impact": contributions
+        })
+
+        explanation["Absolute Impact"] = (
+            explanation["Impact"].abs()
+        )
+
+        explanation = explanation.sort_values(
+            "Absolute Impact",
+            ascending=False
+        ).head(10)
+
+        return explanation
+
+    except Exception as error:
+
+        st.warning(
+            f"SHAP explanation could not be generated: {error}"
+        )
+
+        return None
+
+
+# ============================================================
+# 8. INDIVIDUAL VALUATION PDF
+# ============================================================
 
 def create_valuation_pdf(
-    property_details,
+    property_data,
     predicted_price,
-    shap_details=None
+    explanation=None
 ):
 
     buffer = BytesIO()
 
-    doc = SimpleDocTemplate(
+    document = SimpleDocTemplate(
         buffer,
         pagesize=A4,
         rightMargin=40,
@@ -276,29 +535,25 @@ def create_valuation_pdf(
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Title"],
-        fontSize=21,
-        textColor=colors.HexColor("#17365D"),
         alignment=TA_CENTER,
-        spaceAfter=12
-    )
-
-    heading_style = ParagraphStyle(
-        "SectionHeading",
-        parent=styles["Heading2"],
         textColor=colors.HexColor("#17365D"),
-        spaceBefore=12,
-        spaceAfter=8
+        fontSize=20
     )
 
     story = []
 
     story.append(
-        Paragraph("REAL ESTATE VALUATION REPORT", title_style)
+        Paragraph(
+            "REAL ESTATE VALUATION REPORT",
+            title_style
+        )
     )
+
+    story.append(Spacer(1, 12))
 
     story.append(
         Paragraph(
-            "AI-Powered Property Price Estimation",
+            f"Generated: {datetime.now().strftime('%d %B %Y, %I:%M %p')}",
             styles["Normal"]
         )
     )
@@ -306,850 +561,1955 @@ def create_valuation_pdf(
     story.append(Spacer(1, 20))
 
     story.append(
-        Paragraph("Valuation Summary", heading_style)
+        Paragraph(
+            "Estimated Property Value",
+            styles["Heading2"]
+        )
     )
-
-    summary_data = [
-        ["Estimated Property Price", money(predicted_price)],
-        [
-            "Report Generated",
-            datetime.now().strftime("%d %B %Y, %I:%M %p")
-        ],
-        ["Prediction Model", "Gradient Boosting Regressor"]
-    ]
-
-    summary_table = Table(
-        summary_data,
-        colWidths=[230, 230]
-    )
-
-    summary_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E8F0FA")),
-        ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#17365D")),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-        ("PADDING", (0, 0), (-1, -1), 9)
-    ]))
-
-    story.append(summary_table)
 
     story.append(
-        Paragraph("Property Details", heading_style)
-    )
-
-    property_data = [["Feature", "Value"]]
-
-    for key, value in property_details.items():
-        property_data.append([str(key), str(value)])
-
-    property_table = Table(
-        property_data,
-        colWidths=[230, 230],
-        repeatRows=1
-    )
-
-    property_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-        ("PADDING", (0, 0), (-1, -1), 7),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
-    ]))
-
-    story.append(property_table)
-
-    if shap_details:
-        story.append(
-            Paragraph("Key Model Contributions", heading_style)
+        Paragraph(
+            f"<b>{format_price(predicted_price)}</b>",
+            styles["Heading1"]
         )
-
-        shap_data = [["Feature", "Contribution"]]
-
-        for feature, contribution in shap_details:
-            shap_data.append([
-                str(feature),
-                f"{contribution:+.2f}"
-            ])
-
-        shap_table = Table(
-            shap_data,
-            colWidths=[230, 230]
-        )
-
-        shap_table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
-            ("PADDING", (0, 0), (-1, -1), 7)
-        ]))
-
-        story.append(shap_table)
+    )
 
     story.append(Spacer(1, 20))
 
     story.append(
         Paragraph(
-            "Disclaimer: This estimate is generated using a machine-learning "
-            "model trained on the Ames Housing dataset. It is an educational "
-            "estimate, not a certified appraisal or a live market valuation.",
-            styles["Italic"]
+            "Property Information",
+            styles["Heading2"]
         )
     )
 
-    doc.build(story)
+    selected_fields = [
+        "OverallQual",
+        "GrLivArea",
+        "GarageCars",
+        "TotalBsmtSF",
+        "YearBuilt",
+        "FullBath",
+        "BedroomAbvGr",
+        "LotArea",
+        "Neighborhood"
+    ]
+
+    table_data = [["Feature", "Value"]]
+
+    for field in selected_fields:
+
+        if field in property_data.columns:
+
+            value = property_data.iloc[0][field]
+
+            table_data.append([
+                escape(str(field)),
+                escape(str(value))
+            ])
+
+    property_table = Table(
+        table_data,
+        colWidths=[220, 220]
+    )
+
+    property_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("PADDING", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
+        ])
+    )
+
+    story.append(property_table)
+    story.append(Spacer(1, 20))
+
+    if explanation is not None and not explanation.empty:
+
+        story.append(
+            Paragraph(
+                "SHAP Feature Contributions",
+                styles["Heading2"]
+            )
+        )
+
+        shap_data = [["Feature", "Impact"]]
+
+        for _, row in explanation.iterrows():
+
+            shap_data.append([
+                escape(str(row["Feature"])),
+                f"{row['Impact']:.4f}"
+            ])
+
+        shap_table = Table(
+            shap_data,
+            colWidths=[300, 140]
+        )
+
+        shap_table.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("PADDING", (0, 0), (-1, -1), 6)
+            ])
+        )
+
+        story.append(shap_table)
+        story.append(Spacer(1, 15))
+
+    story.append(
+        Paragraph(
+            "<b>Disclaimer:</b> This report provides an estimated "
+            "property value based on a machine learning model. "
+            "It is for educational and informational purposes only "
+            "and is not a professional property appraisal.",
+            styles["Normal"]
+        )
+    )
+
+    document.build(story)
 
     buffer.seek(0)
 
-    return buffer.getvalue()
+    return buffer
 
 
+# ============================================================
+# 9. PROPERTY COMPARISON PDF
+# ============================================================
 
-def get_shap_explanation(property_data):
-    try:
-        # Get preprocessing and model steps
-        preprocessor = model.named_steps["preprocessor"]
-        trained_model = model.named_steps["model"]
+def create_comparison_pdf(property_results):
 
-        # Transform property data
-        transformed_data = preprocessor.transform(property_data)
+    buffer = BytesIO()
 
-        # Convert transformed data into numeric array
-        if hasattr(transformed_data, "toarray"):
-            transformed_data = transformed_data.toarray()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=35,
+        leftMargin=35,
+        topMargin=40,
+        bottomMargin=40
+    )
 
-        transformed_data = np.asarray(
-            transformed_data,
-            dtype=np.float64
+    styles = getSampleStyleSheet()
+
+    title_style = ParagraphStyle(
+        "ComparisonTitle",
+        parent=styles["Title"],
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#17365D")
+    )
+
+    story = []
+
+    story.append(
+        Paragraph(
+            "PROPERTY COMPARISON REPORT",
+            title_style
         )
+    )
 
-        # Create SHAP explainer
-        explainer = shap.TreeExplainer(trained_model)
+    story.append(Spacer(1, 15))
 
-        # Calculate SHAP values
-        shap_values = explainer.shap_values(
-            transformed_data
+    story.append(
+        Paragraph(
+            f"Generated: {datetime.now().strftime('%d %B %Y, %I:%M %p')}",
+            styles["Normal"]
         )
+    )
 
-        if isinstance(shap_values, list):
-            shap_values = shap_values[0]
+    story.append(Spacer(1, 20))
 
-        shap_values = np.asarray(
-            shap_values,
-            dtype=np.float64
-        )
-
-        if shap_values.ndim == 3:
-            shap_values = shap_values[0]
-
-        shap_values = shap_values.reshape(-1)
-
-        # Get feature names after preprocessing
-        try:
-            feature_names = preprocessor.get_feature_names_out()
-        except Exception:
-            feature_names = [
-                f"Feature {i + 1}"
-                for i in range(len(shap_values))
-            ]
-
-        feature_names = list(feature_names)
-
-        # Match feature names with SHAP values
-        if len(feature_names) != len(shap_values):
-            feature_names = [
-                f"Feature {i + 1}"
-                for i in range(len(shap_values))
-            ]
-
-        explanation = sorted(
-            zip(feature_names, shap_values),
-            key=lambda x: abs(x[1]),
-            reverse=True
-        )
-
-        return explainer, transformed_data, explanation
-
-    except Exception as e:
-        st.warning(
-            f"SHAP explanation could not be generated: {e}"
-        )
-        return None, None, []
-
-    try:
-        explainer = shap.TreeExplainer(
-            model.named_steps["model"]
-        )
-
-        transformed_data = model.named_steps["preprocessor"].transform(
-            property_data
-        )
-
-        shap_values = explainer.shap_values(transformed_data)
-
-        if isinstance(shap_values, list):
-            shap_values = shap_values[0]
-
-        values = np.array(shap_values).reshape(-1)
-
-        feature_names = default_input.columns.tolist()
-
-        if len(feature_names) != len(values):
-            feature_names = [
-                f"Feature {i + 1}"
-                for i in range(len(values))
-            ]
-
-        explanation = sorted(
-            zip(feature_names, values),
-            key=lambda x: abs(x[1]),
-            reverse=True
-        )
-
-        return explainer, transformed_data, explanation
-
-    except Exception as e:
-        st.warning(f"SHAP explanation could not be generated: {e}")
-        return None, None, []
-
-
-# --------------------------------------------------
-# SIDEBAR NAVIGATION
-# --------------------------------------------------
-
-st.sidebar.title("🏠 Real Estate AVM")
-
-st.sidebar.caption(
-    "AI-Powered Property Valuation System"
-)
-
-page = st.sidebar.radio(
-    "Navigation",
-    [
-        "Overview Dashboard",
-        "Property Valuation",
-        "Property Comparison",
-        "Location Analytics",
-        "Model Performance",
-        "SHAP Explainability",
-        "About Project"
+    table_data = [
+        ["Property", "Estimated Value", "Quality", "Living Area"]
     ]
-)
 
-st.sidebar.divider()
+    for result in property_results:
 
-st.sidebar.info(
-    "Machine Learning based property price estimation "
-    "using the Ames Housing dataset."
-)
+        data = result["data"]
 
+        table_data.append([
+            escape(str(result["name"])),
+            format_price(result["price"]),
+            str(data.iloc[0].get("OverallQual", "")),
+            str(data.iloc[0].get("GrLivArea", ""))
+        ])
 
-# --------------------------------------------------
-# PAGE 1: OVERVIEW DASHBOARD
-# --------------------------------------------------
-
-if page == "Overview Dashboard":
-
-    st.markdown(
-        '<div class="main-title">Real Estate Valuation System</div>',
-        unsafe_allow_html=True
+    table = Table(
+        table_data,
+        colWidths=[110, 150, 80, 100]
     )
 
-    st.markdown(
-        '<div class="subtitle">AI-powered property price prediction and analytics</div>',
-        unsafe_allow_html=True
+    table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("PADDING", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE")
+        ])
     )
 
-    st.write("")
+    story.append(table)
+    story.append(Spacer(1, 20))
 
-    st.markdown("### Dashboard Overview")
+    highest = max(
+        property_results,
+        key=lambda item: item["price"]
+    )
+
+    lowest = min(
+        property_results,
+        key=lambda item: item["price"]
+    )
+
+    story.append(
+        Paragraph(
+            f"<b>Highest Estimated Value:</b> "
+            f"{escape(str(highest['name']))} - "
+            f"{format_price(highest['price'])}",
+            styles["Normal"]
+        )
+    )
+
+    story.append(Spacer(1, 8))
+
+    story.append(
+        Paragraph(
+            f"<b>Lowest Estimated Value:</b> "
+            f"{escape(str(lowest['name']))} - "
+            f"{format_price(lowest['price'])}",
+            styles["Normal"]
+        )
+    )
+
+    story.append(Spacer(1, 15))
+
+    story.append(
+        Paragraph(
+            "<b>Disclaimer:</b> These values are model-generated "
+            "estimates for educational purposes and are not "
+            "professional property appraisals.",
+            styles["Normal"]
+        )
+    )
+
+    document.build(story)
+
+    buffer.seek(0)
+
+    return buffer
+
+
+# ============================================================
+# 10. SESSION STATE
+# ============================================================
+
+if "prediction_history" not in st.session_state:
+    st.session_state["prediction_history"] = []
+
+if "comparison_results" not in st.session_state:
+    st.session_state["comparison_results"] = {}
+
+
+# ============================================================
+# 11. SIDEBAR NAVIGATION
+# ============================================================
+
+with st.sidebar:
+
+    st.title("🏠 Real Estate AVM")
+
+    st.caption("AI-Powered Property Valuation System")
+
+    st.divider()
+
+    page = st.radio(
+        "Navigation",
+        [
+            "Home Dashboard",
+            "Property Valuation",
+            "Property Comparison",
+            "Location Analytics",
+            "Price Analysis",
+            "Prediction History",
+            "Model Performance",
+            "SHAP Explainability",
+            "About Project"
+        ],
+        key="main_navigation"
+    )
+
+    st.divider()
+
+    st.caption("Machine Learning Project")
+    st.caption("Dataset: Ames Housing")
+    st.caption("Selected Model: Gradient Boosting")
+
+
+# ============================================================
+# 12. HOME DASHBOARD
+# ============================================================
+
+if page == "Home Dashboard":
+
+    st.title("🏠 Real Estate Valuation System")
+
+    st.markdown("### Property Analytics & Prediction Dashboard")
+
+    st.write(
+        "Monitor property valuations, explore prediction trends "
+        "and review your recent property analysis."
+    )
+
+    st.divider()
+
+    # Use actual predictions generated during this Streamlit session.
+    history = st.session_state["prediction_history"]
+    history_df = pd.DataFrame(history)
+
+    # --------------------------------------------------------
+    # 1. LIVE PREDICTION METRICS
+    # --------------------------------------------------------
+
+    st.subheader("📊 Prediction Overview")
+
+    if not history_df.empty:
+        total_predictions = len(history_df)
+        average_price = history_df["Estimated Price"].mean()
+        highest_price = history_df["Estimated Price"].max()
+    else:
+        total_predictions = 0
+        average_price = 0
+        highest_price = 0
 
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        st.markdown("""
-        <div class="metric-card">
-            <div class="metric-label">Machine Learning Model</div>
-            <div class="metric-value">Gradient Boosting</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.metric("Total Predictions", f"{total_predictions:,}")
 
     with col2:
-        st.markdown("""
-        <div class="metric-card">
-            <div class="metric-label">Dataset</div>
-            <div class="metric-value">Ames Housing</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.metric("Average Property Value", format_price(average_price))
 
     with col3:
-        st.markdown("""
-        <div class="metric-card">
-            <div class="metric-label">Explainability</div>
-            <div class="metric-value">SHAP</div>
-        </div>
-        """, unsafe_allow_html=True)
+        st.metric("Highest Property Value", format_price(highest_price))
 
-    st.write("")
+    st.divider()
 
-    st.markdown("### Available Features")
+    # --------------------------------------------------------
+    # 2. ALL PROPERTY PREDICTIONS
+    # --------------------------------------------------------
 
-    c1, c2 = st.columns(2)
+    st.subheader("🏡 All Property Predictions")
 
-    with c1:
-        st.markdown("""
-        **🏠 Property Valuation**
+    if not history_df.empty:
+        display_df = history_df.copy()
+        display_df["Estimated Price"] = display_df["Estimated Price"].apply(format_price)
 
-        Estimate property prices using machine learning.
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.info(
+            "No predictions available yet. Visit Property Valuation "
+            "and generate your first prediction."
+        )
 
-        **📊 Property Comparison**
+    st.divider()
 
-        Compare two or three property predictions.
+    # --------------------------------------------------------
+    # 3. PROPERTY VALUATION CHART
+    # --------------------------------------------------------
 
-        **📍 Location Analytics**
+    st.subheader("📈 Property Valuation Trends")
 
-        Explore average property prices by neighborhood.
-        """)
+    if not history_df.empty:
+        chart_df = history_df.copy()
 
-    with c2:
-        st.markdown("""
-        **📈 Model Performance**
+        fig = px.bar(
+            chart_df.iloc[::-1],
+            x="Date",
+            y="Estimated Price",
+            color="Neighborhood",
+            hover_data=[
+                "Overall Quality",
+                "Living Area",
+                "Bedrooms",
+                "Year Built"
+            ],
+            title="Property Valuation History",
+            labels={
+                "Estimated Price": "Estimated Value ($)",
+                "Date": "Prediction Date",
+                "Neighborhood": "Neighborhood"
+            }
+        )
 
-        Explore model evaluation information.
+        fig.update_layout(
+            template="plotly_white",
+            xaxis_tickangle=-35,
+            yaxis_tickprefix="$",
+            yaxis_tickformat=",.0f",
+            margin=dict(l=20, r=20, t=60, b=20)
+        )
 
-        **🔍 SHAP Explainability**
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.info(
+            "Your valuation chart will appear here after generating "
+            "property predictions."
+        )
 
-        Understand which property features influence predictions.
+    st.divider()
 
-        **📄 PDF Report**
+    # --------------------------------------------------------
+    # 4. RECENT PREDICTION ACTIVITY
+    # --------------------------------------------------------
 
-        Generate downloadable property valuation reports.
-        """)
+    st.subheader("🕒 Recent Prediction Activity")
 
-    if df is not None:
-        st.markdown("### Dataset Information")
+    if not history_df.empty:
+        recent_df = history_df.head(5)
 
-        col1, col2 = st.columns(2)
+        for _, prediction in recent_df.iterrows():
+            col1, col2 = st.columns([3, 1])
 
-        with col1:
-            st.metric("Total Properties", f"{len(df):,}")
-
-        with col2:
-            if "Neighborhood" in df.columns:
-                st.metric(
-                    "Neighborhoods",
-                    df["Neighborhood"].nunique()
+            with col1:
+                st.markdown(
+                    f"**🏡 {prediction['Neighborhood']}**\n\n"
+                    f"{prediction['Date']} · "
+                    f"Quality: {prediction['Overall Quality']} · "
+                    f"Living Area: {prediction['Living Area']} sq ft"
                 )
 
+            with col2:
+                st.markdown(
+                    f"**{format_price(prediction['Estimated Price'])}**"
+                )
 
-# --------------------------------------------------
-# PAGE 2: PROPERTY VALUATION
-# --------------------------------------------------
+            st.divider()
+    else:
+        st.info(
+            "No recent activity. Your latest predictions will appear here."
+        )
+
+    # --------------------------------------------------------
+    # 5. PROJECT INFORMATION
+    # --------------------------------------------------------
+
+    st.subheader("⚙️ Project Information")
+
+    info_col1, info_col2, info_col3 = st.columns(3)
+
+    with info_col1:
+        st.metric("Prediction Model", "Gradient Boosting")
+
+    with info_col2:
+        st.metric("Machine Learning Models", "3 Evaluated")
+
+    with info_col3:
+        st.metric("Explainable AI", "SHAP")
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # 6. QUICK ACCESS
+    # --------------------------------------------------------
+
+    st.subheader("🚀 Quick Access")
+
+    quick_col1, quick_col2 = st.columns(2)
+
+    with quick_col1:
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h3>🏡 Property Valuation</h3>
+                <p>Enter property details and generate a
+                machine learning-based price estimate.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+    with quick_col2:
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h3>⚖️ Property Comparison</h3>
+                <p>Compare estimated values of two or three
+                residential properties.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+    st.caption(
+        "Currency: USD. Predictions are model-generated estimates "
+        "based on the Ames Housing dataset, not certified appraisals."
+    )
+
+
+# 13. PROPERTY VALUATION
+# ============================================================
 
 elif page == "Property Valuation":
 
-    st.title("🏠 Property Valuation")
+    st.title("🏡 Property Valuation")
 
     st.write(
-        "Enter property details to estimate its market price."
+        "Enter property details to estimate its value."
     )
 
-    with st.form("valuation_form"):
-
-        values = render_property_inputs("valuation")
-
-        submitted = st.form_submit_button(
-            "Predict Property Price",
-            use_container_width=True
-        )
+    submitted, property_data = render_property_inputs(
+        "valuation",
+        "Enter Property Details"
+    )
 
     if submitted:
 
-        property_data, prediction = predict_property(values)
+        is_valid, validation_message = validate_property_data(
+            property_data
+        )
 
-        st.session_state["last_prediction"] = prediction
-        st.session_state["last_property_data"] = property_data
+        if not is_valid:
+
+            st.error(validation_message)
+
+        else:
+
+            try:
+
+                predicted_price = predict_property(property_data)
+
+                if predicted_price <= 0:
+                    raise ValueError("Predicted price must be positive.")
+
+                explanation = get_shap_explanation(property_data)
+
+                st.session_state["last_valuation_data"] = (
+                    property_data.copy()
+                )
+
+                st.session_state["last_valuation_price"] = (
+                    predicted_price
+                )
+
+                st.session_state["last_valuation_explanation"] = (
+                    explanation
+                )
+
+                history_entry = {
+                    "Date": datetime.now().strftime(
+                        "%d-%m-%Y %I:%M %p"
+                    ),
+                    "Estimated Price": predicted_price,
+                    "Neighborhood": property_data.iloc[0].get(
+                        "Neighborhood", "Unknown"
+                    ),
+                    "Overall Quality": property_data.iloc[0]["OverallQual"],
+                    "Living Area": property_data.iloc[0]["GrLivArea"],
+                    "Bedrooms": property_data.iloc[0]["BedroomAbvGr"],
+                    "Year Built": property_data.iloc[0]["YearBuilt"]
+                }
+
+                st.session_state["prediction_history"].insert(
+                    0,
+                    history_entry
+                )
+
+                st.session_state["prediction_history"] = (
+                    st.session_state["prediction_history"][:100]
+                )
+
+                st.success(
+                    "Property valuation completed successfully!"
+                )
+
+            except Exception as error:
+
+                st.error(
+                    f"Prediction failed: {error}"
+                )
+
+    # Display the saved valuation after submission.
+
+    if "last_valuation_price" in st.session_state:
+
+        predicted_price = st.session_state[
+            "last_valuation_price"
+        ]
+
+        property_data = st.session_state[
+            "last_valuation_data"
+        ]
+
+        explanation = st.session_state.get(
+            "last_valuation_explanation"
+        )
 
         st.divider()
 
-        st.subheader("Estimated Property Value")
-
-        st.success(
-            f"Estimated Price: {money(prediction)}"
-        )
+        st.subheader("💰 Estimated Property Value")
 
         st.metric(
             "Predicted Property Price",
-            money(prediction)
+            format_price(predicted_price)
         )
 
-        st.markdown("### SHAP Explainability")
+        st.caption("Model: Gradient Boosting")
 
-        explainer, transformed_data, shap_details = (
-            get_shap_explanation(property_data)
+        st.divider()
+
+        st.subheader("📋 Property Summary")
+
+        summary_fields = [
+            "OverallQual",
+            "GrLivArea",
+            "GarageCars",
+            "TotalBsmtSF",
+            "YearBuilt",
+            "FullBath",
+            "BedroomAbvGr",
+            "LotArea",
+            "Neighborhood"
+        ]
+
+        available_fields = [
+            field for field in summary_fields
+            if field in property_data.columns
+        ]
+
+        st.dataframe(
+            property_data[available_fields],
+            use_container_width=True,
+            hide_index=True
         )
 
-        if shap_details:
+        st.divider()
 
-            top_features = shap_details[:10]
+        st.subheader("📊 Property Characteristics")
 
-            shap_df = pd.DataFrame(
-                top_features,
-                columns=["Feature", "SHAP Contribution"]
+        characteristic_data = pd.DataFrame({
+            "Feature": [
+                "Living Area",
+                "Basement Area",
+                "Lot Area",
+                "Bedrooms",
+                "Bathrooms"
+            ],
+            "Value": [
+                property_data.iloc[0]["GrLivArea"],
+                property_data.iloc[0]["TotalBsmtSF"],
+                property_data.iloc[0]["LotArea"],
+                property_data.iloc[0]["BedroomAbvGr"],
+                property_data.iloc[0]["FullBath"]
+            ]
+        })
+
+        fig_characteristics = px.bar(
+            characteristic_data,
+            x="Feature",
+            y="Value",
+            title="Entered Property Characteristics"
+        )
+
+        fig_characteristics.update_layout(
+            template="plotly_white"
+        )
+
+        st.plotly_chart(
+            fig_characteristics,
+            use_container_width=True
+        )
+
+        st.divider()
+
+        st.subheader("🔍 SHAP Explainability")
+
+        if explanation is not None and not explanation.empty:
+
+            fig = px.bar(
+                explanation.sort_values("Impact"),
+                x="Impact",
+                y="Feature",
+                orientation="h",
+                color="Impact",
+                title="Feature Contribution to Property Price"
             )
 
-            st.bar_chart(
-                shap_df.set_index("Feature")
+            fig.update_layout(
+                template="plotly_white",
+                xaxis_title="SHAP Value",
+                yaxis_title="Property Feature"
             )
 
-            st.markdown("#### Top Feature Contributions")
-
-            st.dataframe(
-                shap_df,
-                use_container_width=True,
-                hide_index=True
+            st.plotly_chart(
+                fig,
+                use_container_width=True
             )
 
-            try:
-                explanation_values = np.array(
-                    explainer.shap_values(transformed_data)
-                )
+        else:
 
-                if explanation_values.ndim == 3:
-                    explanation_values = explanation_values[0]
-
-                if explanation_values.ndim == 2:
-                    explanation_values = explanation_values[0]
-
-                feature_names = list(
-                    model.named_steps["preprocessor"].get_feature_names_out()
-                )
-
-                if len(feature_names) == len(explanation_values):
-                    explanation = shap.Explanation(
-                        values=explanation_values,
-                        base_values=explainer.expected_value,
-                        data=np.array(transformed_data)[0],
-                        feature_names=feature_names
-                    )
-
-                    fig, ax = plt.subplots(figsize=(10, 6))
-
-                    shap.plots.waterfall(
-                        explanation,
-                        max_display=10,
-                        show=False
-                    )
-
-                    st.pyplot(plt.gcf())
-                    plt.close()
-
-            except Exception as e:
-                st.info(
-                    f"Waterfall chart unavailable: {e}"
-                )
+            st.info(
+                "SHAP explanation is currently unavailable."
+            )
 
         st.divider()
 
         st.subheader("📄 Download Valuation Report")
 
-        pdf_details = {
-            key: value
-            for key, value in values.items()
-        }
-
-        pdf_details.update({
-            "Estimated Price": money(prediction)
-        })
-
-        pdf_bytes = create_valuation_pdf(
-            pdf_details,
-            prediction,
-            shap_details[:10] if shap_details else None
+        pdf = create_valuation_pdf(
+            property_data,
+            predicted_price,
+            explanation
         )
 
         st.download_button(
-            label="⬇️ Download PDF Valuation Report",
-            data=pdf_bytes,
+            "Download Valuation Report PDF",
+            data=pdf,
             file_name="property_valuation_report.pdf",
             mime="application/pdf",
             use_container_width=True
         )
 
 
-# --------------------------------------------------
-# PAGE 3: PROPERTY COMPARISON
-# --------------------------------------------------
+# ============================================================
+# 14. PROPERTY COMPARISON
+# ============================================================
 
 elif page == "Property Comparison":
 
-    st.title("⚖️ Property Comparison")
+    st.title("🏘️ Property Comparison")
 
     st.write(
-        "Compare estimated prices of two or three properties."
+        "Compare the estimated values of two or three properties."
     )
 
     number_of_properties = st.radio(
-        "Number of properties",
+        "Number of Properties",
         [2, 3],
-        horizontal=True
+        horizontal=True,
+        key="comparison_count"
     )
 
-    with st.form("comparison_form"):
+    results = st.session_state["comparison_results"]
 
-        property_values = []
+    if number_of_properties == 2:
+        results.pop(3, None)
 
-        for i in range(number_of_properties):
+    st.divider()
 
-            st.markdown(f"### Property {i + 1}")
+    comparison_cols = st.columns(number_of_properties)
 
-            values = render_property_inputs(
-                f"comparison_{i}"
+    for index in range(1, number_of_properties + 1):
+
+        with comparison_cols[index - 1]:
+
+            submitted, property_data = render_property_inputs(
+                f"comparison_{index}",
+                f"Property {index}"
             )
 
-            property_values.append(values)
+            if submitted:
 
-            if i < number_of_properties - 1:
-                st.divider()
+                is_valid, message = validate_property_data(
+                    property_data
+                )
 
-        compare = st.form_submit_button(
-            "Compare Properties",
-            use_container_width=True
-        )
+                if not is_valid:
 
-    if compare:
+                    st.error(message)
 
-        results = []
+                else:
 
-        for i, values in enumerate(property_values):
+                    try:
 
-            _, prediction = predict_property(values)
+                        price = predict_property(property_data)
 
-            results.append({
-                "Property": f"Property {i + 1}",
-                "Estimated Price": prediction,
-                **values
-            })
+                        results[index] = {
+                            "name": f"Property {index}",
+                            "data": property_data.copy(),
+                            "price": price
+                        }
 
-        results_df = pd.DataFrame(results)
+                        st.success(
+                            f"Property {index} saved successfully!"
+                        )
+
+                    except Exception as error:
+
+                        st.error(
+                            f"Prediction failed: {error}"
+                        )
+
+    st.divider()
+
+    st.subheader("Submitted Properties")
+
+    for index in range(1, number_of_properties + 1):
+
+        if index in results:
+
+            st.metric(
+                f"Property {index} Estimated Value",
+                format_price(results[index]["price"])
+            )
+
+        else:
+
+            st.info(
+                f"Property {index} has not been submitted yet."
+            )
+
+    if all(
+        index in results
+        for index in range(1, number_of_properties + 1)
+    ):
+
+        property_results = [
+            results[index]
+            for index in range(1, number_of_properties + 1)
+        ]
 
         st.divider()
 
         st.subheader("Comparison Results")
 
-        columns = st.columns(number_of_properties)
+        metric_cols = st.columns(number_of_properties)
 
-        for i, result in enumerate(results):
+        for index, result in enumerate(property_results):
 
-            with columns[i]:
+            with metric_cols[index]:
+
                 st.metric(
-                    result["Property"],
-                    money(result["Estimated Price"])
+                    result["name"],
+                    format_price(result["price"])
                 )
 
-        st.markdown("### Price Comparison Chart")
-
-        chart_df = pd.DataFrame({
+        chart_data = pd.DataFrame({
             "Property": [
-                r["Property"] for r in results
+                result["name"]
+                for result in property_results
             ],
             "Estimated Price": [
-                r["Estimated Price"] for r in results
+                result["price"]
+                for result in property_results
             ]
         })
 
-        st.bar_chart(
-            chart_df.set_index("Property")
+        fig = px.bar(
+            chart_data,
+            x="Property",
+            y="Estimated Price",
+            color="Property",
+            text_auto=".2s",
+            title="Estimated Property Value Comparison"
         )
 
-        st.markdown("### Property Details")
+        fig.update_layout(
+            template="plotly_white",
+            showlegend=False,
+            yaxis_title="Estimated Price ($)"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+        st.subheader("Property Details")
+
+        comparison_table = []
+
+        for result in property_results:
+
+            row = {
+                "Property": result["name"],
+                "Estimated Price": format_price(result["price"])
+            }
+
+            for column in [
+                "OverallQual",
+                "GrLivArea",
+                "GarageCars",
+                "TotalBsmtSF",
+                "YearBuilt",
+                "FullBath",
+                "BedroomAbvGr",
+                "LotArea",
+                "Neighborhood"
+            ]:
+
+                if column in result["data"].columns:
+
+                    row[column] = (
+                        result["data"].iloc[0][column]
+                    )
+
+            comparison_table.append(row)
 
         st.dataframe(
-            results_df,
+            pd.DataFrame(comparison_table),
             use_container_width=True,
             hide_index=True
         )
 
         highest = max(
-            results,
-            key=lambda x: x["Estimated Price"]
+            property_results,
+            key=lambda item: item["price"]
         )
 
         lowest = min(
-            results,
-            key=lambda x: x["Estimated Price"]
+            property_results,
+            key=lambda item: item["price"]
         )
 
         st.success(
-            f"{highest['Property']} has the highest estimated value: "
-            f"{money(highest['Estimated Price'])}"
+            f"{highest['name']} has the highest estimated value: "
+            f"{format_price(highest['price'])}"
         )
 
         st.info(
-            f"Price difference: "
-            f"{money(highest['Estimated Price'] - lowest['Estimated Price'])}"
+            "Difference between highest and lowest estimates: "
+            f"{format_price(highest['price'] - lowest['price'])}"
         )
 
+        comparison_pdf = create_comparison_pdf(
+            property_results
+        )
 
-# --------------------------------------------------
-# PAGE 4: LOCATION ANALYTICS
-# --------------------------------------------------
+        st.download_button(
+            "📄 Download Comparison Report PDF",
+            data=comparison_pdf,
+            file_name="property_comparison_report.pdf",
+            mime="application/pdf",
+            use_container_width=True
+        )
+
+    else:
+
+        submitted_count = sum(
+            index in results
+            for index in range(1, number_of_properties + 1)
+        )
+
+        st.warning(
+            f"Submit all {number_of_properties} properties to see "
+            f"the comparison. Submitted: {submitted_count}/"
+            f"{number_of_properties}."
+        )
+
+    if st.button(
+        "🔄 Start New Comparison",
+        use_container_width=True
+    ):
+
+        st.session_state["comparison_results"] = {}
+
+        st.rerun()
+
+
+# ============================================================
+# 15. LOCATION ANALYTICS
+# ============================================================
 
 elif page == "Location Analytics":
 
     st.title("📍 Location Analytics")
 
     st.write(
-        "Explore property prices across different neighborhoods."
+        "Analyze property prices and housing trends "
+        "across different neighborhoods."
     )
 
-    if df is None:
+    if (
+        df.empty
+        or "Neighborhood" not in df.columns
+        or "SalePrice" not in df.columns
+    ):
 
-        st.error(
-            "Dataset not found. Please place ames_housing.csv "
-            "in your project folder."
-        )
-
-    elif "Neighborhood" not in df.columns or "SalePrice" not in df.columns:
-
-        st.error(
-            "Dataset must contain Neighborhood and SalePrice columns."
+        st.warning(
+            "Neighborhood or sale price dataset is unavailable."
         )
 
     else:
 
-        neighborhood_stats = (
-            df.groupby("Neighborhood")["SalePrice"]
-            .agg(
-                Property_Count="count",
-                Average_Price="mean",
-                Median_Price="median",
-                Minimum_Price="min",
-                Maximum_Price="max"
-            )
-            .reset_index()
-            .sort_values(
-                "Average_Price",
-                ascending=False
-            )
+        neighborhood_data = df.copy()
+
+        neighborhood_data["Neighborhood"] = (
+            neighborhood_data["Neighborhood"].astype(str)
         )
+
+        neighborhoods = sorted(
+            neighborhood_data["Neighborhood"].dropna().unique()
+        )
+
+        selected_neighborhoods = st.multiselect(
+            "Select Neighborhoods",
+            neighborhoods,
+            default=neighborhoods
+        )
+
+        min_price = int(
+            neighborhood_data["SalePrice"].min()
+        )
+
+        max_price = int(
+            neighborhood_data["SalePrice"].max()
+        )
+
+        price_range = st.slider(
+            "Sale Price Range",
+            min_value=min_price,
+            max_value=max_price,
+            value=(min_price, max_price),
+            step=1000
+        )
+
+        filtered_data = neighborhood_data[
+            neighborhood_data["Neighborhood"].isin(
+                selected_neighborhoods
+            )
+            & neighborhood_data["SalePrice"].between(
+                price_range[0],
+                price_range[1]
+            )
+        ]
+
+        st.divider()
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        with col1:
+
+            st.metric(
+                "Properties",
+                f"{len(filtered_data):,}"
+            )
+
+        with col2:
+
+            average_price = (
+                filtered_data["SalePrice"].mean()
+                if not filtered_data.empty else 0
+            )
+
+            st.metric(
+                "Average Price",
+                format_price(average_price)
+            )
+
+        with col3:
+
+            median_price = (
+                filtered_data["SalePrice"].median()
+                if not filtered_data.empty else 0
+            )
+
+            st.metric(
+                "Median Price",
+                format_price(median_price)
+            )
+
+        with col4:
+
+            highest_price = (
+                filtered_data["SalePrice"].max()
+                if not filtered_data.empty else 0
+            )
+
+            st.metric(
+                "Highest Price",
+                format_price(highest_price)
+            )
+
+        if filtered_data.empty:
+
+            st.warning(
+                "No properties match the selected filters."
+            )
+
+        else:
+
+            neighborhood_summary = (
+                filtered_data.groupby("Neighborhood")
+                .agg(
+                    Property_Count=("SalePrice", "count"),
+                    Average_Price=("SalePrice", "mean"),
+                    Median_Price=("SalePrice", "median"),
+                    Minimum_Price=("SalePrice", "min"),
+                    Maximum_Price=("SalePrice", "max")
+                )
+                .reset_index()
+                .sort_values(
+                    "Average_Price",
+                    ascending=False
+                )
+            )
+
+            st.divider()
+
+            st.subheader("Average Price by Neighborhood")
+
+            fig_average = px.bar(
+                neighborhood_summary,
+                x="Neighborhood",
+                y="Average_Price",
+                color="Average_Price",
+                text_auto=".2s",
+                title="Average Property Price"
+            )
+
+            fig_average.update_layout(
+                template="plotly_white",
+                xaxis_title="Neighborhood",
+                yaxis_title="Average Price ($)"
+            )
+
+            st.plotly_chart(
+                fig_average,
+                use_container_width=True
+            )
+
+            st.subheader("Property Count by Neighborhood")
+
+            fig_count = px.bar(
+                neighborhood_summary.sort_values(
+                    "Property_Count",
+                    ascending=False
+                ),
+                x="Neighborhood",
+                y="Property_Count",
+                color="Property_Count",
+                text_auto=True,
+                title="Number of Properties"
+            )
+
+            fig_count.update_layout(
+                template="plotly_white",
+                xaxis_title="Neighborhood",
+                yaxis_title="Property Count"
+            )
+
+            st.plotly_chart(
+                fig_count,
+                use_container_width=True
+            )
+
+            st.subheader("Property Price Distribution")
+
+            fig_box = px.box(
+                filtered_data,
+                x="Neighborhood",
+                y="SalePrice",
+                color="Neighborhood",
+                title="Price Distribution by Neighborhood"
+            )
+
+            fig_box.update_layout(
+                template="plotly_white",
+                showlegend=False,
+                xaxis_title="Neighborhood",
+                yaxis_title="Sale Price ($)"
+            )
+
+            st.plotly_chart(
+                fig_box,
+                use_container_width=True
+            )
+
+            st.divider()
+
+            st.subheader("Neighborhood Summary Table")
+
+            st.dataframe(
+                neighborhood_summary.style.format({
+                    "Average_Price": "${:,.2f}",
+                    "Median_Price": "${:,.2f}",
+                    "Minimum_Price": "${:,.2f}",
+                    "Maximum_Price": "${:,.2f}"
+                }),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.divider()
+
+            st.subheader("Individual Neighborhood Analysis")
+
+            selected_one = st.selectbox(
+                "Choose a Neighborhood",
+                sorted(
+                    filtered_data["Neighborhood"].unique()
+                )
+            )
+
+            individual_data = filtered_data[
+                filtered_data["Neighborhood"] == selected_one
+            ]
+
+            col1, col2, col3 = st.columns(3)
+
+            with col1:
+
+                st.metric(
+                    "Average Price",
+                    format_price(
+                        individual_data["SalePrice"].mean()
+                    )
+                )
+
+            with col2:
+
+                st.metric(
+                    "Median Price",
+                    format_price(
+                        individual_data["SalePrice"].median()
+                    )
+                )
+
+            with col3:
+
+                st.metric(
+                    "Property Count",
+                    len(individual_data)
+                )
+
+
+# ============================================================
+# 16. PRICE ANALYSIS
+# ============================================================
+
+elif page == "Price Analysis":
+
+    st.title("📈 Property Price Analysis")
+
+    st.write(
+        "Explore historical property prices, living areas "
+        "and neighborhood-level trends."
+    )
+
+    if df.empty or "SalePrice" not in df.columns:
+
+        st.warning("Sale price dataset is unavailable.")
+
+    else:
+
+        analysis_data = df.copy()
+
+        st.subheader("Dataset Price Statistics")
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        with col1:
+
+            st.metric(
+                "Average Price",
+                format_price(
+                    analysis_data["SalePrice"].mean()
+                )
+            )
+
+        with col2:
+
+            st.metric(
+                "Median Price",
+                format_price(
+                    analysis_data["SalePrice"].median()
+                )
+            )
+
+        with col3:
+
+            st.metric(
+                "Minimum Price",
+                format_price(
+                    analysis_data["SalePrice"].min()
+                )
+            )
+
+        with col4:
+
+            st.metric(
+                "Maximum Price",
+                format_price(
+                    analysis_data["SalePrice"].max()
+                )
+            )
+
+        st.divider()
+
+        st.subheader("Sale Price Distribution")
+
+        fig_hist = px.histogram(
+            analysis_data,
+            x="SalePrice",
+            nbins=40,
+            title="Distribution of Property Sale Prices",
+            labels={
+                "SalePrice": "Sale Price ($)"
+            }
+        )
+
+        fig_hist.update_layout(
+            template="plotly_white"
+        )
+
+        st.plotly_chart(
+            fig_hist,
+            use_container_width=True
+        )
+
+        if "Neighborhood" in analysis_data.columns:
+
+            st.divider()
+
+            st.subheader("Average Price by Neighborhood")
+
+            neighborhood_prices = (
+                analysis_data.groupby("Neighborhood")["SalePrice"]
+                .mean()
+                .sort_values(ascending=False)
+                .reset_index()
+            )
+
+            fig_neighborhood = px.bar(
+                neighborhood_prices,
+                x="Neighborhood",
+                y="SalePrice",
+                color="SalePrice",
+                title="Average Property Price by Neighborhood",
+                labels={
+                    "SalePrice": "Average Sale Price ($)"
+                }
+            )
+
+            fig_neighborhood.update_layout(
+                template="plotly_white",
+                xaxis_tickangle=-45
+            )
+
+            st.plotly_chart(
+                fig_neighborhood,
+                use_container_width=True
+            )
+
+        if "GrLivArea" in analysis_data.columns:
+
+            st.divider()
+
+            st.subheader("Living Area vs Sale Price")
+
+            fig_area = px.scatter(
+                analysis_data,
+                x="GrLivArea",
+                y="SalePrice",
+                opacity=0.6,
+                title="Relationship Between Living Area and Sale Price",
+                labels={
+                    "GrLivArea": "Living Area (sq ft)",
+                    "SalePrice": "Sale Price ($)"
+                }
+            )
+
+            fig_area.update_layout(
+                template="plotly_white"
+            )
+
+            st.plotly_chart(
+                fig_area,
+                use_container_width=True
+            )
+
+        if "OverallQual" in analysis_data.columns:
+
+            st.divider()
+
+            st.subheader("Overall Quality vs Sale Price")
+
+            quality_prices = (
+                analysis_data.groupby("OverallQual")["SalePrice"]
+                .mean()
+                .reset_index()
+            )
+
+            fig_quality = px.line(
+                quality_prices,
+                x="OverallQual",
+                y="SalePrice",
+                markers=True,
+                title="Average Sale Price by Overall Quality",
+                labels={
+                    "OverallQual": "Overall Quality",
+                    "SalePrice": "Average Sale Price ($)"
+                }
+            )
+
+            fig_quality.update_layout(
+                template="plotly_white"
+            )
+
+            st.plotly_chart(
+                fig_quality,
+                use_container_width=True
+            )
+
+        st.caption(
+            "Analysis is based on historical Ames Housing records "
+            "and does not represent real-time market prices."
+        )
+
+
+# ============================================================
+# 17. PREDICTION HISTORY
+# ============================================================
+
+elif page == "Prediction History":
+
+    st.title("🕒 Prediction History")
+
+    st.write(
+        "Review property valuations generated during this session."
+    )
+
+    history = st.session_state["prediction_history"]
+
+    if not history:
+
+        st.info(
+            "No prediction history is available. "
+            "Generate a valuation first."
+        )
+
+    else:
+
+        history_df = pd.DataFrame(history)
+
+        st.subheader("History Summary")
 
         col1, col2, col3 = st.columns(3)
 
         with col1:
+
             st.metric(
-                "Total Neighborhoods",
-                len(neighborhood_stats)
+                "Total Predictions",
+                len(history_df)
             )
 
         with col2:
+
             st.metric(
-                "Total Properties",
-                f"{len(df):,}"
+                "Highest Estimated Price",
+                format_price(
+                    history_df["Estimated Price"].max()
+                )
             )
 
         with col3:
+
             st.metric(
-                "Overall Average Price",
-                money(df["SalePrice"].mean())
+                "Average Estimated Price",
+                format_price(
+                    history_df["Estimated Price"].mean()
+                )
             )
 
         st.divider()
 
-        st.markdown("### Average Price by Neighborhood")
-
-        chart_data = neighborhood_stats[
-            ["Neighborhood", "Average_Price"]
-        ].set_index("Neighborhood")
-
-        st.bar_chart(chart_data)
-
-        st.markdown("### Property Count by Neighborhood")
-
-        count_data = neighborhood_stats[
-            ["Neighborhood", "Property_Count"]
-        ].set_index("Neighborhood")
-
-        st.bar_chart(count_data)
-
-        st.divider()
-
-        st.markdown("### Explore Individual Neighborhood")
-
-        selected_neighborhood = st.selectbox(
-            "Select Neighborhood",
-            neighborhood_stats["Neighborhood"].tolist()
-        )
-
-        selected_data = neighborhood_stats[
-            neighborhood_stats["Neighborhood"]
-            == selected_neighborhood
-        ].iloc[0]
-
-        c1, c2, c3 = st.columns(3)
-
-        with c1:
-            st.metric(
-                "Average Price",
-                money(selected_data["Average_Price"])
-            )
-
-        with c2:
-            st.metric(
-                "Median Price",
-                money(selected_data["Median_Price"])
-            )
-
-        with c3:
-            st.metric(
-                "Property Count",
-                int(selected_data["Property_Count"])
-            )
-
-        st.divider()
-
-        st.markdown("### Neighborhood Price Analysis")
+        st.subheader("All Predictions")
 
         st.dataframe(
-            neighborhood_stats.style.format({
-                "Average_Price": "${:,.2f}",
-                "Median_Price": "${:,.2f}",
-                "Minimum_Price": "${:,.2f}",
-                "Maximum_Price": "${:,.2f}"
+            history_df.style.format({
+                "Estimated Price": "${:,.2f}"
             }),
             use_container_width=True,
             hide_index=True
         )
 
+        st.divider()
 
-# --------------------------------------------------
-# PAGE 5: MODEL PERFORMANCE
-# --------------------------------------------------
+        st.subheader("Prediction Price Comparison")
+
+        fig_history = px.bar(
+            history_df.iloc[::-1],
+            x="Date",
+            y="Estimated Price",
+            color="Neighborhood",
+            title="Recent Property Valuations",
+            labels={
+                "Estimated Price": "Estimated Price ($)",
+                "Date": "Prediction Date"
+            }
+        )
+
+        fig_history.update_layout(
+            template="plotly_white",
+            xaxis_tickangle=-45
+        )
+
+        st.plotly_chart(
+            fig_history,
+            use_container_width=True
+        )
+
+        csv_data = history_df.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            "Download Prediction History CSV",
+            data=csv_data,
+            file_name="prediction_history.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+        if st.button(
+            "Clear Prediction History",
+            use_container_width=True
+        ):
+
+            st.session_state["prediction_history"] = []
+
+            st.rerun()
+
+    st.caption(
+        "History is stored in the current Streamlit session. "
+        "It is not permanent database storage."
+    )
+
+
+# ============================================================
+# 18. MODEL PERFORMANCE
+# ============================================================
 
 elif page == "Model Performance":
 
-    st.title("📈 Model Performance")
+    st.title("📊 Model Performance")
 
     st.write(
-        "The project uses Gradient Boosting as its selected prediction model."
+        "Evaluation and comparison of machine learning models "
+        "used in this project."
     )
 
-    st.markdown("### Model Comparison")
+    # Historical five-fold cross-validation RMSE values.
 
-    performance_data = pd.DataFrame({
+    cv_data = pd.DataFrame({
         "Model": [
             "Gradient Boosting",
             "LightGBM",
             "Random Forest"
         ],
         "Cross Validation RMSE": [
-            26452.69,
-            28446.20,
-            29605.79
+            26452.691730,
+            28446.196109,
+            29605.793661
         ]
     })
 
+    best_model = cv_data.loc[
+        cv_data["Cross Validation RMSE"].idxmin()
+    ]
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+
+        st.metric(
+            "Best CV Model",
+            best_model["Model"]
+        )
+
+    with col2:
+
+        st.metric(
+            "Lowest CV RMSE",
+            format_price(
+                best_model["Cross Validation RMSE"]
+            )
+        )
+
+    with col3:
+
+        improvement = (
+            (
+                cv_data["Cross Validation RMSE"].max()
+                - best_model["Cross Validation RMSE"]
+            )
+            / cv_data["Cross Validation RMSE"].max()
+        ) * 100
+
+        st.metric(
+            "Improvement vs Highest CV RMSE",
+            f"{improvement:.2f}%"
+        )
+
+    st.caption(
+        "These RMSE values are historical five-fold cross-validation "
+        "results recorded for the project."
+    )
+
+    st.divider()
+
+    st.subheader("Cross-Validation RMSE Comparison")
+
+    fig_cv = px.bar(
+        cv_data.sort_values("Cross Validation RMSE"),
+        x="Model",
+        y="Cross Validation RMSE",
+        color="Model",
+        text_auto=".2s",
+        title="Five-Fold Cross-Validation RMSE"
+    )
+
+    fig_cv.update_layout(
+        template="plotly_white",
+        showlegend=False,
+        yaxis_title="Cross-Validation RMSE ($)"
+    )
+
+    st.plotly_chart(
+        fig_cv,
+        use_container_width=True
+    )
+
     st.dataframe(
-        performance_data,
+        cv_data.style.format({
+            "Cross Validation RMSE": "${:,.2f}"
+        }),
         use_container_width=True,
         hide_index=True
     )
 
-    st.markdown("### RMSE Comparison")
+    st.divider()
 
-    st.bar_chart(
-        performance_data.set_index("Model")
+    st.subheader("Selected Model Test-Set Evaluation")
+
+    # Read test metrics from model_information.json.
+    # Do not invent missing values.
+
+    metric_keys = {
+        "MAE": "test_mae",
+        "RMSE": "test_rmse",
+        "R² Score": "test_r2_score"
+    }
+
+    available_metrics = {}
+
+    for label, key in metric_keys.items():
+
+        value = model_info.get(key)
+
+        if value is not None:
+
+            try:
+
+                value = float(value)
+
+                if np.isfinite(value):
+                    available_metrics[label] = value
+
+            except (TypeError, ValueError):
+                pass
+
+    if available_metrics:
+
+        metric_cols = st.columns(len(available_metrics))
+
+        for index, (label, value) in enumerate(
+            available_metrics.items()
+        ):
+
+            with metric_cols[index]:
+
+                if label == "R² Score":
+
+                    st.metric(
+                        label,
+                        f"{value:.4f}"
+                    )
+
+                else:
+
+                    st.metric(
+                        label,
+                        format_price(value)
+                    )
+
+    else:
+
+        st.info(
+            "Test-set MAE, RMSE and R² values are not available "
+            "in models/model_information.json. Add the actual "
+            "notebook evaluation values there to display them."
+        )
+
+    st.divider()
+
+    st.subheader("Understanding the Metrics")
+
+    st.markdown("""
+    **Mean Absolute Error (MAE)**
+
+    Average absolute difference between actual and predicted prices.
+    Lower MAE indicates smaller average prediction errors.
+
+    **Root Mean Squared Error (RMSE)**
+
+    Measures prediction errors while giving greater weight to
+    larger errors. Lower RMSE indicates better performance.
+
+    **R² Score**
+
+    Indicates how much variation in property prices is explained
+    by the model. A score closer to 1 indicates a stronger fit.
+
+    **Cross-Validation RMSE**
+
+    Measures model performance across validation folds during
+    model selection and tuning.
+    """)
+
+    st.caption(
+        "Cross-validation and test-set metrics are different "
+        "evaluation results and should not be treated as interchangeable."
     )
 
-    st.success(
-        "Gradient Boosting achieved the lowest RMSE "
-        "among the compared models."
-    )
 
-    st.info(
-        "RMSE represents the typical scale of prediction error. "
-        "A lower RMSE indicates better predictive performance "
-        "on the evaluation data."
-    )
-
-
-# --------------------------------------------------
-# PAGE 6: SHAP EXPLAINABILITY
-# --------------------------------------------------
+# ============================================================
+# 19. SHAP EXPLAINABILITY
+# ============================================================
 
 elif page == "SHAP Explainability":
 
     st.title("🔍 SHAP Explainability")
 
     st.write(
-        "SHAP helps explain how different property features "
-        "influence machine-learning predictions."
+        "Understand how different property features influence "
+        "the machine learning prediction."
     )
 
-    st.markdown("### How SHAP Works")
+    if "last_valuation_data" not in st.session_state:
 
-    st.markdown("""
-    - SHAP means SHapley Additive exPlanations.
-    - It explains individual model predictions.
-    - Positive contributions increase the prediction.
-    - Negative contributions decrease the prediction.
-    - It helps make machine-learning predictions easier to understand.
-    """)
+        st.info(
+            "First generate a property valuation in the "
+            "Property Valuation page."
+        )
 
-    st.markdown("### SHAP in This Project")
+    else:
 
-    st.info(
-        "The Property Valuation page displays feature contributions "
-        "for the selected property when the model and preprocessing "
-        "pipeline support SHAP TreeExplainer."
-    )
+        property_data = st.session_state[
+            "last_valuation_data"
+        ]
+
+        explanation = st.session_state.get(
+            "last_valuation_explanation"
+        )
+
+        if explanation is None:
+
+            explanation = get_shap_explanation(
+                property_data
+            )
+
+        if explanation is not None and not explanation.empty:
+
+            st.subheader("Top Feature Contributions")
+
+            chart_data = explanation.copy()
+
+            chart_data["Direction"] = np.where(
+                chart_data["Impact"] >= 0,
+                "Increases Prediction",
+                "Decreases Prediction"
+            )
+
+            fig = px.bar(
+                chart_data.sort_values("Impact"),
+                x="Impact",
+                y="Feature",
+                color="Direction",
+                orientation="h",
+                title="SHAP Feature Impact"
+            )
+
+            fig.update_layout(
+                template="plotly_white",
+                xaxis_title="SHAP Value",
+                yaxis_title="Feature"
+            )
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
+
+            st.subheader("Feature Contribution Table")
+
+            st.dataframe(
+                explanation[
+                    ["Feature", "Impact", "Absolute Impact"]
+                ],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.caption(
+                "Positive SHAP values push the prediction higher; "
+                "negative values push it lower relative to the "
+                "model's baseline prediction."
+            )
+
+        else:
+
+            st.warning(
+                "SHAP explanation is unavailable for this prediction."
+            )
 
 
-# --------------------------------------------------
-# PAGE 7: ABOUT PROJECT
-# --------------------------------------------------
+# ============================================================
+# 20. ABOUT PROJECT
+# ============================================================
 
 elif page == "About Project":
 
-    st.title("ℹ️ About Project")
+    st.title("ℹ️ About the Project")
+
+    st.write(
+        "Real Estate Valuation System is a machine learning "
+        "project that predicts residential property prices "
+        "using property characteristics."
+    )
+
+    st.divider()
+
+    st.subheader("Project Overview")
 
     st.markdown("""
-    ## Real Estate Valuation System
+    The project uses the Ames Housing dataset to build a
+    machine learning-based property valuation system.
 
-    This project uses machine learning to estimate residential
-    property prices using the Ames Housing dataset.
+    Users can enter property details and receive an estimated
+    property value through a trained Gradient Boosting model.
 
-    ### Technology Stack
-
-    - Python
-    - Pandas
-    - NumPy
-    - Scikit-learn
-    - Gradient Boosting
-    - SHAP
-    - Streamlit
-    - Matplotlib
-    - ReportLab
-
-    ### Main Features
-
-    1. Property price prediction
-    2. Property comparison
-    3. Neighborhood price analytics
-    4. Model performance comparison
-    5. SHAP explainability
-    6. Downloadable PDF valuation report
-
-    ### Dataset
-
-    Ames Housing dataset.
-
-    ### Project Purpose
-
-    To demonstrate how machine learning can support
-    property price estimation and data-driven analysis.
-
-    ### Disclaimer
-
-    This is an educational machine-learning project.
-    Its predictions are not certified property appraisals
-    or live market valuations.
+    The application also provides property comparison,
+    location analytics, price analysis, PDF reports,
+    prediction history and SHAP explainability.
     """)
+
+    st.divider()
+
+    st.subheader("Technology Stack")
+
+    technologies = [
+        "Python",
+        "Pandas",
+        "NumPy",
+        "Scikit-learn",
+        "Gradient Boosting",
+        "LightGBM",
+        "SHAP",
+        "Streamlit",
+        "Plotly",
+        "ReportLab"
+    ]
+
+    st.write(" | ".join(technologies))
+
+    st.divider()
+
+    st.subheader("Machine Learning Workflow")
+
+    workflow = [
+        "Dataset collection",
+        "Data preprocessing",
+        "Exploratory data analysis",
+        "Feature engineering",
+        "Train-test splitting",
+        "Model training",
+        "Hyperparameter tuning",
+        "Model evaluation",
+        "Model selection",
+        "SHAP explainability",
+        "Deployment using Streamlit"
+    ]
+
+    for index, step in enumerate(workflow, start=1):
+
+        st.write(f"**{index}.** {step}")
+
+    st.divider()
+
+    st.subheader("Dataset Information")
+
+    if not df.empty:
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            st.metric(
+                "Rows",
+                f"{df.shape[0]:,}"
+            )
+
+        with col2:
+
+            st.metric(
+                "Columns",
+                f"{df.shape[1]:,}"
+            )
+
+    st.divider()
+
+    st.subheader("Project Developer")
+
+    st.write("**Sushant Tiwari**")
+
+    st.write(
+        "B.Tech — Computer Science and Engineering (AI/ML)"
+    )
+
+    st.write(
+        "Dev Bhoomi Uttarakhand University"
+    )
+
+    st.divider()
+
+    st.subheader("Project Limitations")
+
+    st.warning("""
+    - The model is trained using the Ames Housing dataset.
+    - Predictions are expressed in USD.
+    - The dataset represents historical property transactions.
+    - The input form exposes selected features only.
+    - Other model features retain values from the saved default input.
+    - Prediction history is session-based.
+    - Predictions are not professional property appraisals.
+    - SHAP explains model behavior; it does not establish causation.
+    """)
+
+
+# ============================================================
+# 21. FOOTER
+# ============================================================
+
+st.divider()
+
+st.markdown(
+    """
+    <div style="text-align:center; padding:10px;">
+        <p>🏠 Real Estate Valuation System</p>
+        <p>AI-Powered Property Price Prediction</p>
+        <p>Built with Python, Machine Learning and Streamlit</p>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
