@@ -1,0 +1,87 @@
+
+/* =================================
+   REAL ESTATE AVM - PREMIUM THEME
+================================= */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+.stApp {
+    background: #f5f7fc;
+    font-family: 'Inter', sans-serif;
+}
+
+/* Main content */
+.main .block-container {
+    max-width: 1450px;
+    padding: 2rem 2.5rem 3rem;
+}
+
+/* Headings */
+h1, h2, h3 {
+    color: #172b4d;
+    font-weight: 700;
+}
+
+/* Sidebar */
+section[data-testid="stSidebar"] {
+    background: #ffffff;
+    border-right: 1px solid #e7ecf3;
+}
+
+section[data-testid="stSidebar"] h1,
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3 {
+    color: #172b4d;
+}
+
+/* Metric cards */
+div[data-testid="stMetric"] {
+    background: #ffffff;
+    border: 1px solid #e6ebf2;
+    border-radius: 14px;
+    padding: 20px;
+    box-shadow: 0 3px 12px rgba(23, 43, 77, 0.04);
+}
+
+/* Forms */
+div[data-testid="stForm"] {
+    background: #ffffff;
+    padding: 24px;
+    border: 1px solid #e6ebf2;
+    border-radius: 16px;
+}
+
+/* Buttons */
+.stButton button,
+.stFormSubmitButton button {
+    background: #2563eb;
+    color: #ffffff;
+    border: none;
+    border-radius: 9px;
+    font-weight: 600;
+    padding: 10px 20px;
+}
+
+.stButton button:hover,
+.stFormSubmitButton button:hover {
+    background: #1d4ed8;
+    color: #ffffff;
+    border: none;
+}
+
+/* Dataframes and charts */
+div[data-testid="stDataFrame"] {
+    border: 1px solid #e6ebf2;
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+/* Alerts */
+div[data-testid="stAlert"] {
+    border-radius: 12px;
+}
+
+/* Dividers */
+hr {
+    border-color: #e6ebf2;
+}
